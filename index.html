@@ -59,7 +59,7 @@
   const LS_LEIDOS = 'walkie_leidos';
   const MAX_MENSAJES = 8;
   const MAX_BYTES_JSON = 800 * 1024;
-  const INTERVALO_SONDEO = 15000;
+  const INTERVALO_SONDEO = 3000;
   const BITRATE = 24000;
   const STREAM_URL = 'https://streamer.radio.co/s20bb84b02/listen';
   const REINTENTO_STREAM_MS = 4000;
@@ -118,7 +118,7 @@
     if (streamActivo) return;
     streamActivo = true;
     streamKeepAlive.src = STREAM_URL;
-    streamKeepAlive.volume = 0.05;
+    streamKeepAlive.volume = 0.02;
     const p = streamKeepAlive.play();
     if (p && p.then) {
       p.then(function () {
