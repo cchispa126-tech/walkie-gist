@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Walkie Gist</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #111; color: #eee; }
+  h1 { font-size: 1.2rem; margin: 0 0 12px; }
+  #estado { font-size: 0.9rem; color: #aaa; margin-bottom: 12px; min-height: 1.2em; }
+  #btnHablar {
+    width: 100%; padding: 24px; font-size: 1.2rem; border: none; border-radius: 12px;
+    background: #2d7d46; color: #fff; font-weight: bold; touch-action: none; user-select: none;
+  }
+  #btnHablar.grabando { background: #b33; }
+  #btnHablar:disabled { background: #444; color: #888; }
+  #mensajes { margin-top: 16px; }
+  .msg { background: #1e1e1e; border-radius: 8px; padding: 8px 10px; margin-bottom: 8px; border-left: 4px solid transparent; }
+  .msg.no-leido { border-left-color: #2d7d46; }
+  .msg .meta { font-size: 0.75rem; color: #888; margin-bottom: 4px; display: flex; justify-content: space-between; align-items: center; }
+  .msg .meta .pendiente { color: #2d7d46; font-weight: bold; }
+  .msg .btn-descargar {
+    font-size: 0.7rem; padding: 2px 8px; background: #333; color: #eee; border: 1px solid #555;
+    border-radius: 4px; cursor: pointer;
+  }
+  .msg .btn-descargar:hover { background: #444; }
+  audio { width: 100%; }
+  #config { margin-top: 16px; padding: 10px; background: #1a1a1a; border-radius: 8px; font-size: 0.85rem; }
+  #config input { width: 100%; box-sizing: border-box; margin: 4px 0 8px; padding: 6px; background: #222; color: #eee; border: 1px solid #444; border-radius: 4px; }
+  #config button { padding: 8px 12px; background: #2d7d46; color: #fff; border: none; border-radius: 6px; }
+  .oculto { display: none; }
+</style>
+</head>
+<body>
+
+<h1>Walkie Gist</h1>
+<div id="estado">Cargando…</div>
+
+<button id="btnHablar" disabled>Mantén pulsado para hablar</button>
+
+<div id="mensajes"></div>
+
+<div id="config" class="oculto">
+  <div>No hay configuración guardada. Pega el Gist ID y el token, o pasa la etiqueta NFC con la URL que los incluya.</div>
+  <input id="inGist" placeholder="Gist ID">
+  <input id="inToken" placeholder="Token de GitHub (permiso gist)" type="password">
+  <button id="btnGuardar">Guardar</button>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  const LS_GIST = 'walkie_gist_id';
+  const LS_TOKEN = 'walkie_token';
+  const LS_AUTOR = 'walkie_autor';
+  const LS_LEIDOS = 'walkie_leidos';
+  const MAX_MENSAJES = 8;
+  const MAX_BYTES_JSON = 800 * 1024;
+  const INTERVALO_SONDEO = 15000;
+  const BITRATE = 24000;
+
+  const estadoEl = document.getElementById('estado');
+  const btnHablar = document.getElementById('btnHablar');
+  const mensajesEl = document.getElementById('mensajes');
+  const configEl = document.getElementById('config');
+  const inGist = document.getElementById('inGist');
+  const inToken = document.getElementById('inToken');
+  const btnGuardar = document.getElementById('btnGuardar');
+
+  let gistId = null;
+  let token = null;
+  let autor = null;
+  let ultimoTs = 0;
+  let grabando = false;
+  let mediaRecorder = null;
+  let chunks = [];
+  let stream = null;
+  let temporizadorSondeo = null;
+  let ultimaLista = { mensajes: [] };
+  let audioCtx = null;
+
+  function cargarConfig() {
+    const params = new URLSearchParams(location.search);
+    const gistUrl = params.get('gist');
+    const tokenUrl = params.get('token');
+
+    if (gistUrl && tokenUrl) {
+      gistId = extraerGistId(gistUrl);
+      token = tokenUrl;
+      localStorage.setItem(LS_GIST, gistId);
+      localStorage.setItem(LS_TOKEN, token);
+      history.replaceState(null, '', location.pathname);
+    } else {
+      gistId = localStorage.getItem(LS_GIST);
+      token = localStorage.getItem(LS_TOKEN);
+    }
+
+    autor = localStorage.getItem(LS_AUTOR);
+    if (!autor) {
+      autor = 'movil-' + Math.random().toString(36).slice(2, 8);
+      localStorage.setItem(LS_AUTOR, autor);
+    }
+  }
+
+  function extraerGistId(valor) {
+    const m = valor.match(/([a-f0-9]{20,})/i);
+    return m ? m[1] : valor.trim();
+  }
+
+  function hayConfig() {
+    return !!(gistId && token);
+  }
+
+  function actualizarUI() {
+    if (hayConfig()) {
+      configEl.classList.add('oculto');
+      btnHablar.disabled = false;
+      estadoEl.textContent = 'Listo. Autor: ' + autor;
+      iniciarSondeo();
+    } else {
+      configEl.classList.remove('oculto');
+      btnHablar.disabled = true;
+      estadoEl.textContent = 'Falta configuración.';
+    }
+  }
+
+  btnGuardar.addEventListener('click', function () {
+    const g = extraerGistId(inGist.value);
+    const t = inToken.value.trim();
+    if (!g || !t) {
+      alert('Rellena Gist ID y token.');
+      return;
+    }
+    gistId = g;
+    token = t;
+    localStorage.setItem(LS_GIST, gistId);
+    localStorage.setItem(LS_TOKEN, token);
+    actualizarUI();
+  });
+
+  function cabeceras() {
+    return {
+      'Authorization': 'Bearer ' + token,
+      'Accept': 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28'
+    };
+  }
+
+  async function leerGist() {
+    const res = await fetch('https://api.github.com/gists/' + gistId, {
+      headers: cabeceras()
+    });
+    if (!res.ok) {
+      throw new Error('Error leyendo Gist: ' + res.status);
+    }
+    const data = await res.json();
+    const archivo = data.files['walkie.json'];
+    if (!archivo) return { mensajes: [] };
+    const contenido = archivo.truncated
+      ? await descargarCrudo(archivo.raw_url)
+      : archivo.content;
+    try {
+      const obj = JSON.parse(contenido);
+      if (!obj.mensajes) obj.mensajes = [];
+      return obj;
+    } catch (e) {
+      return { mensajes: [] };
+    }
+  }
+
+  async function descargarCrudo(url) {
+    const res = await fetch(url, { headers: cabeceras() });
+    if (!res.ok) throw new Error('Error descargando contenido');
+    return await res.text();
+  }
+
+  async function escribirGist(obj) {
+    const cuerpo = {
+      files: {
+        'walkie.json': { content: JSON.stringify(obj) }
+      }
+    };
+    const res = await fetch('https://api.github.com/gists/' + gistId, {
+      method: 'PATCH',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, cabeceras()),
+      body: JSON.stringify(cuerpo)
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error('Error escribiendo Gist: ' + res.status + ' ' + txt);
+    }
+  }
+
+  function rotar(obj) {
+    let m = obj.mensajes;
+    while (m.length > MAX_MENSAJES) m.shift();
+    while (m.length > 1 && JSON.stringify(obj).length > MAX_BYTES_JSON) {
+      m.shift();
+    }
+    return obj;
+  }
+
+  async function iniciarGrabacion() {
+    if (!hayConfig() || grabando) return;
+    desbloquearAudio();
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (e) {
+      estadoEl.textContent = 'No se pudo acceder al micrófono: ' + e.message;
+      return;
+    }
+    const opciones = { audioBitsPerSecond: BITRATE };
+    if (MediaRecorder.isTypeSupported('audio/webm;codecs=opus')) {
+      opciones.mimeType = 'audio/webm;codecs=opus';
+    } else if (MediaRecorder.isTypeSupported('audio/mp4')) {
+      opciones.mimeType = 'audio/mp4';
+    }
+    chunks = [];
+    mediaRecorder = new MediaRecorder(stream, opciones);
+    mediaRecorder.ondataavailable = function (ev) {
+      if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+    };
+    mediaRecorder.onstop = function () {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      const blob = new Blob(chunks, { type: mediaRecorder.mimeType });
+      enviarMensaje(blob);
+    };
+    mediaRecorder.start();
+    grabando = true;
+    btnHablar.classList.add('grabando');
+    btnHablar.textContent = 'Grabando… suelta para enviar';
+    estadoEl.textContent = 'Grabando… (sondeo en pausa)';
+  }
+
+  function detenerGrabacion() {
+    if (!grabando || !mediaRecorder) return;
+    grabando = false;
+    btnHablar.classList.remove('grabando');
+    btnHablar.textContent = 'Mantén pulsado para hablar';
+    mediaRecorder.stop();
+  }
+
+  btnHablar.addEventListener('pointerdown', function (e) {
+    e.preventDefault();
+    iniciarGrabacion();
+  });
+  btnHablar.addEventListener('pointerup', function (e) {
+    e.preventDefault();
+    detenerGrabacion();
+  });
+  btnHablar.addEventListener('pointerleave', function () {
+    if (grabando) detenerGrabacion();
+  });
+  btnHablar.addEventListener('pointercancel', function () {
+    if (grabando) detenerGrabacion();
+  });
+
+  function blobABase64(blob, callback) {
+    const reader = new FileReader();
+    reader.onloadend = function () {
+      const base64 = reader.result.split(',')[1];
+      callback(base64);
+    };
+    reader.readAsDataURL(blob);
+  }
+
+  async function enviarMensaje(blob) {
+    estadoEl.textContent = 'Enviando…';
+    blobABase64(blob, async function (base64) {
+      try {
+        const obj = await leerGist();
+        const ts = Date.now();
+        obj.mensajes.push({
+          autor: autor,
+          ts: ts,
+          mime: blob.type || 'audio/webm',
+          audio: base64
+        });
+        rotar(obj);
+        await escribirGist(obj);
+        ultimoTs = Math.max(ultimoTs, ts);
+        marcarLeido(ts);
+        estadoEl.textContent = 'Enviado.';
+        renderizar(obj, ts);
+      } catch (e) {
+        estadoEl.textContent = 'Error al enviar: ' + e.message;
+      }
+    });
+  }
+
+  function iniciarSondeo() {
+    if (temporizadorSondeo) return;
+    temporizadorSondeo = setInterval(sondear, INTERVALO_SONDEO);
+  }
+
+  function hayAudioSonando() {
+    const audios = mensajesEl.querySelectorAll('audio');
+    for (let i = 0; i < audios.length; i++) {
+      if (!audios[i].paused && !audios[i].ended) return true;
+    }
+    return false;
+  }
+
+  async function sondear() {
+    if (!hayConfig()) return;
+    if (grabando || hayAudioSonando()) return;
+    if (document.visibilityState !== 'visible') return;
+    try {
+      const obj = await leerGist();
+      const lista = obj.mensajes || [];
+      let maxTs = ultimoTs;
+      let nuevo = null;
+      lista.forEach(function (m) {
+        if (m.ts > maxTs) {
+          maxTs = m.ts;
+          nuevo = m;
+        }
+      });
+      if (nuevo) {
+        ultimoTs = maxTs;
+        avisoSonoro(); // doble pitido llamativo
+        renderizar(obj, nuevo.ts);
+        estadoEl.textContent = 'Mensaje nuevo pendiente de escuchar.';
+      } else {
+        renderizar(obj, null);
+      }
+    } catch (e) {
+      estadoEl.textContent = 'Error de sondeo: ' + e.message;
+    }
+  }
+
+  // --- Aviso sonoro (doble pitido, square, más volumen) ---
+
+  function desbloquearAudio() {
+    try {
+      if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+      }
+    } catch (e) {}
+  }
+
+  function avisoSonoro() {
+    try {
+      if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume();
+      }
+      const ahora = audioCtx.currentTime;
+      // Dos pitidos: uno a 0 s y otro a 0,25 s
+      [0, 0.25].forEach(function (offset) {
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'square';
+        osc.frequency.value = 1000;
+        gain.gain.value = 0.2;
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(ahora + offset);
+        osc.stop(ahora + offset + 0.15);
+      });
+    } catch (e) {}
+  }
+
+  // --- Leídos (local) ---
+
+  function cargarLeidos() {
+    try {
+      return JSON.parse(localStorage.getItem(LS_LEIDOS) || '[]');
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function guardarLeidos(lista) {
+    const recortada = lista.slice(-50);
+    localStorage.setItem(LS_LEIDOS, JSON.stringify(recortada));
+  }
+
+  function marcarLeido(ts) {
+    const leidos = cargarLeidos();
+    if (leidos.indexOf(ts) === -1) {
+      leidos.push(ts);
+      guardarLeidos(leidos);
+    }
+  }
+
+  function esLeido(ts) {
+    return cargarLeidos().indexOf(ts) !== -1;
+  }
+
+  function contarPendientes(obj) {
+    let n = 0;
+    (obj.mensajes || []).forEach(function (m) {
+      if (!esLeido(m.ts)) n++;
+    });
+    return n;
+  }
+
+  function descargarAudio(m) {
+    try {
+      const binario = atob(m.audio);
+      const bytes = new Uint8Array(binario.length);
+      for (let i = 0; i < binario.length; i++) {
+        bytes[i] = binario.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: m.mime || 'audio/webm' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const fecha = new Date(m.ts);
+      const nombre = m.autor + '_' + fecha.toISOString().replace(/[:.]/g, '-') + extensionDesdeMime(m.mime);
+      a.href = url;
+      a.download = nombre;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+    } catch (e) {
+      estadoEl.textContent = 'Error al descargar: ' + e.message;
+    }
+  }
+
+  function extensionDesdeMime(mime) {
+    if (!mime) return '.webm';
+    if (mime.indexOf('mp4') !== -1 || mime.indexOf('aac') !== -1) return '.m4a';
+    if (mime.indexOf('ogg') !== -1) return '.ogg';
+    return '.webm';
+  }
+
+  function renderizar(obj, tsNuevo) {
+    ultimaLista = obj;
+    mensajesEl.innerHTML = '';
+    const lista = obj.mensajes.slice().reverse();
+    lista.forEach(function (m) {
+      const leido = esLeido(m.ts);
+      const div = document.createElement('div');
+      div.className = 'msg' + (leido ? '' : ' no-leido');
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      const info = document.createElement('span');
+      info.textContent = m.autor + ' · ' + new Date(m.ts).toLocaleTimeString();
+      if (!leido) {
+        const span = document.createElement('span');
+        span.className = 'pendiente';
+        span.textContent = ' · PENDIENTE';
+        info.appendChild(span);
+      }
+      meta.appendChild(info);
+      const btnDesc = document.createElement('button');
+      btnDesc.className = 'btn-descargar';
+      btnDesc.textContent = 'Descargar';
+      btnDesc.addEventListener('click', function (e) {
+        e.stopPropagation();
+        descargarAudio(m);
+      });
+      meta.appendChild(btnDesc);
+      div.appendChild(meta);
+      const audio = document.createElement('audio');
+      audio.controls = true;
+      try {
+        const binario = atob(m.audio);
+        const bytes = new Uint8Array(binario.length);
+        for (let i = 0; i < binario.length; i++) {
+          bytes[i] = binario.charCodeAt(i);
+        }
+        const blob = new Blob([bytes], { type: m.mime || 'audio/webm' });
+        audio.src = URL.createObjectURL(blob);
+      } catch (e) {
+        audio.src = 'data:' + (m.mime || 'audio/webm') + ';base64,' + m.audio;
+      }
+      audio.addEventListener('play', function () {
+        marcarLeido(m.ts);
+        div.classList.remove('no-leido');
+        const p = info.querySelector('.pendiente');
+        if (p) p.remove();
+        actualizarEstadoPendientes();
+      });
+      div.appendChild(audio);
+      mensajesEl.appendChild(div);
+    });
+    actualizarEstadoPendientes();
+  }
+
+  function actualizarEstadoPendientes() {
+    const n = contarPendientes(ultimaLista);
+    if (n > 0) {
+      estadoEl.textContent = n + ' mensaje' + (n === 1 ? '' : 's') + ' pendiente' + (n === 1 ? '' : 's') + ' de escuchar.';
+    } else {
+      estadoEl.textContent = 'Todo escuchado.';
+    }
+  }
+
+  cargarConfig();
+  actualizarUI();
+  if (hayConfig()) {
+    sondear();
+  }
+})();
+</script>
+</body>
+</html>
