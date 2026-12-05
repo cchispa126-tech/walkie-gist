@@ -453,7 +453,7 @@
         const gain = audioCtx.createGain();
         osc.type = 'square';
         osc.frequency.value = 1000;
-        gain.gain.value = 0.4;
+        gain.gain.value = 0.6;
         osc.connect(gain);
         gain.connect(audioCtx.destination);
         osc.start(ahora + offset);
