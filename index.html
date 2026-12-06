@@ -118,7 +118,7 @@
     if (streamActivo) return;
     streamActivo = true;
     streamKeepAlive.src = STREAM_URL;
-    streamKeepAlive.volume = 0.005;
+    streamKeepAlive.volume = 0.002;
     const p = streamKeepAlive.play();
     if (p && p.then) {
       p.then(function () {
